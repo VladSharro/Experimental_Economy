@@ -417,25 +417,69 @@ sm <- (shot %% 10000 - 2020) * 12 + shot %/% 10000 # but remember that most inte
 sm[sm < int_month - 12] <- NA
 barplot(tapply(w, sm, sum) / sum(w[!is.na(sm)]), col = "steelblue", names.arg = paste(month.abb[(as.numeric(names(table(sm))) - 1) %% 12 + 1], 2020 + (as.numeric(names(table(sm))) - 1) %/% 12), las = 2, cex.names = 0.7, ylim = c(0, 0.3), main = "Month of most recent flu shot (weighted)", ylab = "Share of vaccinated")
 
-# v <- c("FLUSHOT7", "FLSHTMY3", "IDATE", "_LLCPWT", "_AGE80")
-# prep <- function(file, yr) {
-#   d <- read_xpt(file, col_select = all_of(v))
-#   d <- data.frame(y = ifelse(d$FLUSHOT7 == 1, 1, ifelse(d$FLUSHOT7 == 2, 0, NA)),
-#                   shot = ifelse(d$FLSHTMY3 %in% c(777777, 999999), NA, d$FLSHTMY3),
-#                   int_month = (as.numeric(substr(d$IDATE, 5, 8)) - 2020) * 12 + as.numeric(substr(d$IDATE, 1, 2)),
-#                   w = d$`_LLCPWT`, age = d$`_AGE80`, file = yr)
-#   d[complete.cases(d[, names(d) != "shot"]), ]
-# }
-# both <- rbind(prep("LLCP2020.XPT", 2020), prep("LLCP2021.XPT", 2021))
-# both$sm <- (both$shot %% 10000 - 2020) * 12 + both$shot %/% 10000
-# both$sm[both$sm > both$int_month] <- NA
-# both$sm[both$sm < both$int_month - 12] <- NA
-# table(both$int_month, both$file)
-# t <- tapply(both$w, list(both$file, both$sm), sum); t[is.na(t)] <- 0
-# m <- as.numeric(colnames(t))
-# barplot(prop.table(t, 1), beside = TRUE, col = c("steelblue", "tomato"), border = NA, legend.text = TRUE,
-#         names.arg = paste(month.abb[(m - 1) %% 12 + 1], 2020 + (m - 1) %/% 12), las = 2, cex.names = 0.6,
-#         main = "Month of most recent flu shot, by survey file (weighted)", ylab = "Share of vaccinated in that file")
+
+# 1. Load and prepare one survey file
+# Months are counted from January 2020 (1 = Jan 2020, 13 = Jan 2021)
+# WARNING: this code chunk needs the 2021 data
+
+prepare_file <- function(file, survey) {
+  d <- read_xpt(file, col_select = c("FLUSHOT7", "FLSHTMY3", "IDATE", "_LLCPWT"))
+  
+  # Interview month
+  interview_year  <- as.numeric(substr(d$IDATE, 5, 8))
+  interview_month <- as.numeric(substr(d$IDATE, 1, 2))
+  int_month <- (interview_year - 2020) * 12 + interview_month
+  
+  # Month of most recent flu shot (format MMYYYY)
+  shot_date <- as.numeric(d$FLSHTMY3)
+  shot_date[shot_date %in% c(777777, 999999)] <- NA
+  shot_month <- (shot_date %% 10000 - 2020) * 12 + shot_date %/% 10000
+  
+  # Keep only shots within the 12 months before the interview
+  shot_month[which(shot_month > int_month | shot_month < int_month - 12)] <- NA
+  
+  # Vaccinated: 1 = yes, 0 = no
+  y <- ifelse(d$FLUSHOT7 == 1, 1, ifelse(d$FLUSHOT7 == 2, 0, NA))
+  
+  result <- data.frame(y, int_month, shot_month, w = d$`_LLCPWT`, file = survey)
+  result[!is.na(result$y) & !is.na(result$int_month), ]
+}
+
+both <- rbind(prepare_file("LLCP2020.XPT", 2020),
+              prepare_file("LLCP2021.XPT", 2021))
+
+table(both$int_month, both$file)
+
+# 2. Month of most recent flu shot
+
+shot_weights <- tapply(both$w, list(both$file, both$shot_month), sum)
+shot_weights[is.na(shot_weights)] <- 0
+shot_shares <- prop.table(shot_weights, 1)
+
+months <- as.numeric(colnames(shot_shares))
+month_labels <- paste(month.abb[(months - 1) %% 12 + 1],
+                      2020 + (months - 1) %/% 12)
+
+barplot(shot_shares, beside = TRUE, col = c("steelblue", "tomato"),
+        border = NA, legend.text = TRUE, names.arg = month_labels,
+        las = 2, cex.names = 0.6,
+        main = "Month of most recent flu shot, by survey file (weighted)",
+        ylab = "Share of vaccinated in that file")
+
+# 3. Uptake among February-May interviews
+
+interviews_2020 <- subset(both, int_month %in% 2:5)
+interviews_2021 <- subset(both, int_month %in% 14:17)
+
+uptake <- c("2020" = weighted.mean(interviews_2020$y, interviews_2020$w),
+            "2021" = weighted.mean(interviews_2021$y, interviews_2021$w))
+uptake
+
+barplot(uptake, ylim = c(0, 0.6), col = c("steelblue", "tomato"),
+        main = "Flu vaccination uptake by year (weighted)",
+        ylab = "Share vaccinated")
+
+# No large net change in Feb-May uptake, 2020 vs 2021
 # COVID timing is not huge concern => no sign that COVID raised flu vaccination (needed data from year 2021 to see this)
 
 # ---- Seasonal comparison -----------------------------------------------------
@@ -451,17 +495,97 @@ barplot(prop.table(tapply(w[s], season[s], sum))[c("Never", "Spring", "Summer", 
 # ---- LASSO -------------------------------------------------------------------
 
 set.seed(123)
-cv <- cv.glmnet(x[train, ], y[train], family = "binomial", weights = w[train], nfolds = 5)
-plot(cv)
+cv <- cv.glmnet(x[train, ], y[train], family = "binomial", weights = w[train], nfolds = 5) # binomial deviance: score for the predicted probabilities; lower = better
+plot(cv) # red dots: average score across 5 folds, grey bars: how much it varied between folds (dotted line left: lambda.min, right: lambda.1se - penalty whose score is still within 1 SE of the best but uses less variables, performs as well as the best and is simpler)
 model <- glmnet(x[train, ], y[train], family = "binomial", weights = w[train], lambda = cv$lambda.1se)
 p <- predict(model, x[test, ], type = "response")[, 1]
 
-b <- as.matrix(coef(model)); b <- b[b[, 1] != 0, , drop = FALSE]; b[order(-abs(b[, 1])), , drop = FALSE]
+b <- as.matrix(coef(model))
+b <- b[b[, 1] != 0, , drop = FALSE] # pick only non-zero ones
+b[order(-abs(b[, 1])), , drop = FALSE] # order by absolute size and display 
+# INTERPRETATION: coeff = log odds, exp(coeff) = odds ratio e.g. CHECKUP Never: those people are less likely to be vaccinated than people with a checkup within 1 year (odds ratio 0.63)
 
-pred <- as.numeric(p > 0.5)
-confusionMatrix(round(xtabs(w[test] ~ pred + ytest)), positive = "0")
+pred <- as.numeric(p > 0.5) # predicted class: 1 = vaccinated if p > 0.5, else 0
+cm  <- confusionMatrix(round(xtabs(w[test] ~ pred + ytest)), positive = "0")
+cm
+#                              actual: not vacc.   actual: vacc.
+# predicted: not vaccinated         53,902            25,540
+# predicted: vaccinated             24,724            46,107
+# Sensitivity 68.6%: share of the unvaccinated correctly found
+# Specificity 64.4%: share of the vaccinated correctly recognised
 
-WeightedAUC(WeightedROC(p, ytest, w[test]))
+roc <- WeightedROC(p, ytest, w[test])
+plot(roc$FPR, roc$TPR, type = "l", xlab = "Share of unvaccinated wrongly called vaccinated", ylab = "Share of vaccinated correctly found", main = "ROC curve (lasso)")
+abline(0, 1, lty = 2)
+# ROC curve: share of vaccinated correctly found vs. unvaccinated wrongly labelled, for every cut-off (dashed line = coin flip)
+auc <- WeightedAUC(roc)
+auc
+# AUC: chance that a random vaccinated person gets a higher p than a random unvaccinated one (0.5 = coin flip, 1 = every vaccinated person gets a higher predicted probability than every unvaccinated person)
+# RESULTS: AUC=0.73: if you pick one vaccinated and one unvaccinated person at random, the lasso gives the vaccinated person the higher probability in about 73% of cases
 
 plot(cv$glmnet.fit, xvar = "lambda")
 abline(v = log(cv$lambda.1se), lty = 2)
+# Coefficient paths: each line = one variable shrinking to 0 as the penalty grows; numbers on top = variables still in the model; dashed line = chosen penalty (1se, ~52 variables)
+
+# ---- LASSO: odds ratios of selected variables ----
+
+pick <- data.frame(
+  var   = c("HLTHPLN1", "MEDCOST", "PERSDOC2No", "CHECKUP15+ years",
+            "CVDCRHD4", "CHCCOPD2", "ASTHMA3", "X_SMOKER3Never",
+            "EMPLOY1Retired", "EMPLOY1Student", "EDUCACollege graduate", "X_RACEBlack, non-Hispanic", "X_RACEHispanic",
+            "X_AGE80"),
+  label = c("Insured (vs. uninsured)", "Cost barrier: yes (vs. no)", "Personal doctor: none (vs. one)", "Checkup: 5+ years (vs. within 1 year)",
+            "Heart disease (vs. none)", "COPD (vs. none)", "Asthma (vs. none)", "Never smoked (vs. daily smoker)",
+            "Retired (vs. employed)", "Student (vs. employed)", "College graduate (vs. no school)", "Black (vs. White)", "Hispanic (vs. White)",
+            "10 years older"),
+  theme = rep(c("Access to health care", "Health status", "Background", "Age"), c(4, 4, 5, 1)),
+  unit  = c(rep(1, 13), 10))
+
+cols <- c("Access to health care" = "steelblue", "Health status" = "tomato", "Background" = "seagreen", "Age" = "grey30") # color by theme
+pick$or <- exp(pick$unit * coef(model)[pick$var, 1]) # Odds ratio = exp(unit * lasso coefficient), because we change age to effect at 10 year interval
+
+dotchart(pick$or, labels = pick$label, groups = factor(pick$theme, unique(pick$theme)), log = "x", pch = 16,
+         color = cols[pick$theme], gcolor = cols[unique(pick$theme)], xlab = "Odds ratio (log scale)", main = "Lasso: odds ratios for flu vaccination by characteristic")
+abline(v = 1, lty = 2)
+# Insured (vs. uninsured): OR 1.49 = 49% higher odds; insurance goes with more shots
+# Cost barrier: yes (vs. no): OR 0.95 = 5% lower odds; close to 1, cost itself separates little
+# Personal doctor: none (vs. one): OR 0.68 = 32% lower odds; no regular doctor, fewer shots
+# Checkup: 5+ years (vs. within 1 year): OR 0.35 = 65% lower odds; strongest effect, no contact with the system
+# Heart disease (vs. none): OR 1.22 = 22% higher odds; at-risk group, only slightly more vaccinated
+# COPD (vs. none): OR 1.10 = 10% higher odds; very small effect
+# Asthma (vs. none): OR 1.12 = 12% higher odds; very small effect
+# Never smoked (vs. daily smoker): OR 1.27 = 27% higher odds; healthier behaviour, more shots
+# Retired (vs. employed): OR 1.39 = 39% higher odds; older, more contact with doctors
+# Student (vs. employed): OR 1.57 = 57% higher odds; highest of all, young but vaccinated more than the employed
+# College graduate (vs. no school): OR 1.47 = 47% higher odds; compared with a tiny reference group
+# Black (vs. White): OR 0.73 = 27% lower odds; gap remains after controlling for access
+# Hispanic (vs. White): OR 0.87 = 13% lower odds; smaller gap
+# 10 years older: OR 1.16 = 16% higher odds per decade; small because retired and chronic conditions carry age information
+
+# Odds ratios are associations with other variables held fixed, not causal effects
+# The surprise: people with heart disease, COPD or asthma, who need the shot most, are only a little more likely to get it
+# Whether people see a doctor matters much more for getting a flu shot than whether they are sick
+# Concern: people usually have to visit a doctor to get a flu shot (checkup may partially measure the outcome) --> what if we remove it?
+
+x2 <- x[, !grepl("^CHECKUP1", colnames(x))]   # drop all checkup columns
+cv2 <- cv.glmnet(x2[train, ], y[train], family = "binomial", weights = w[train], nfolds = 5)
+model2 <- glmnet(x2[train, ], y[train], family = "binomial", weights = w[train], lambda = cv2$lambda.1se)
+p2 <- predict(model2, x2[test, ], type = "response")[, 1]
+WeightedAUC(WeightedROC(p2, ytest, w[test]))  
+# Excluding the checkup variables, which may partly capture the visit at which the shot is given, lowers the test AUC only slightly (0.729 to 0.721)
+
+# ---- Evaluation --------------------------------------------------------------
+
+eval_lasso <- data.frame(
+  Model       = "Lasso",
+  Accuracy    = unname(cm$overall["Accuracy"]),
+  Sensitivity = unname(cm$byClass["Sensitivity"]),       # unvaccinated correctly found
+  Specificity = unname(cm$byClass["Specificity"]),       # vaccinated correctly found
+  F1          = unname(cm$byClass["F1"]),            # balance of sensitivity and PPV
+  AUC         = auc)
+
+kable(eval_lasso, digits = 3, row.names = FALSE,
+      caption = "Lasso: test-set performance") |>
+  kable_classic_2(full_width = FALSE) |>
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, border_right = TRUE, include_thead = TRUE)  
